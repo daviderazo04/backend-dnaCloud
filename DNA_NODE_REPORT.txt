@@ -1,0 +1,131 @@
+DNA Distributed Compute Node - Functional Overview
+
+1. Propósito general
+Este programa es un nodo de cómputo distribuido diseñado para comparar dos archivos de entrada grandes (A.clean y B.clean) en un modo paralelo y producir un archivo final de similitud. Está pensado para ejecutarse en un clúster de nodos coordinados con Redis y un plano de control remoto, donde un nodo actúa como líder y los demás como trabajadores.
+
+2. Para qué está pensado
+- Procesar grandes archivos por fragmentos (chunks).
+- Repartir trabajo entre nodos usando un flujo de trabajos en Redis.
+- Mantener un único coordinador (líder) responsable de la planificación, la recuperación de trabajos y la reducción final.
+- Ser tolerante a fallos de nodos y permitir reintentos automáticos.
+- Generar eventos e indicadores de estado para un tablero o frontend.
+
+3. Componentes principales
+- main.py: arranca el nodo, establece la configuración, conecta con Redis, lanza heartbeat, elección de líder, watcher de líder y worker.
+- leader_election.py: asegura que solo un nodo sea líder usando Redis SET NX PX con un token de seguridad.
+- leader.py: si el nodo es líder, crea el manifiesto de trabajo, recupera trabajos atascados, procesa comandos y concatena resultados.
+- worker.py: consume trabajos, procesa chunks, sube parciales y actualiza el estado en Redis.
+- manifest.py: construye el plan de procesamiento en chunks a partir de los tamaños de los archivos A y B.
+- scp_client.py: envía y recibe archivos al plano de control mediante SCP/SSH, con modo local para demos.
+- redis_state.py: define claves Redis y helpers para estado de run, trabajo, nodos y eventos.
+
+4. Flujo de arranque
+- El nodo carga la configuración desde variables de entorno.
+- Configura logging estructurado JSON.
+- Conecta a Redis y espera hasta que esté disponible.
+- Crea un cliente SCP para operaciones de archivo.
+- Inicia heartbeat periódico y la elección de líder.
+- Inicia un worker en todos los nodos (el código actual lo hace en modo demo siempre).
+- Un hilo watcher crea y destruye la instancia Leader cuando el nodo gana o pierde la elección.
+
+5. Elección de líder
+- Se usa la clave Redis `leader:lock`.
+- El nodo candidato guarda un JSON con node_id, prioridad, token y epoch.
+- El primer nodo que logra SET NX se convierte en líder.
+- El líder renueva periódicamente el lock con un script Lua que exige coincidencia de token.
+- Si la renovación falla, el nodo pierde el rol y deja de liderar.
+- Si `CAN_BE_LEADER=false`, el nodo no compite por liderazgo.
+
+6. Lógica de asignación de carga
+- El líder construye un manifiesto de chunks a partir de los tamaños de los archivos de entrada.
+- Usa el tamaño mínimo entre A y B para comparaciones y emite una advertencia si difieren.
+- Cada chunk recibe un ID determinista `chunk_000000`, `chunk_000001`, etc.
+- El líder publica un mensaje por chunk en el stream Redis `stream:jobs:{run_id}`.
+- Los workers leen de ese stream usando `XREADGROUP` en el grupo `dna-workers`.
+- Cada worker procesa tantas tareas concurrentes como le permita `WORKER_CONCURRENCY`.
+- La asignación es dinámica: los workers reclaman trabajos en orden de disponibilidad.
+
+7. Trabajo del worker
+- Descarga los archivos de entrada remotos si no existen localmente.
+- Lee su estado de control en Redis: ACTIVE, PAUSED, DRAINING o DISABLED.
+- Si el worker está ACTIVE y hay capacidad, lee trabajos pendientes y los envía al pool de procesos.
+- Antes de procesar, comprueba el estado actual del chunk en Redis:
+    - Si ya está DONE, el worker lo omite y ACK del mensaje.
+    - Esto evita reprocesar trabajos duplicados.
+- Marca el chunk como PROCESSING, ejecuta la comparación con NumPy y genera un archivo parcial de `X` y `.`.
+- Sube el parcial y su metadata al plano de control.
+- Si la subida y el procesado son exitosos, guarda el estado DONE con checksum y estadísticas.
+- Si falla, marca el chunk FAILED o RETRY y no ACK, para que el líder pueda recuperarlo.
+
+8. Recuperación de fallos de nodos o trabajos atascados
+- El nodo líder monitorea latidos de heartbeat en `nodes:{node_id}`.
+- Si un nodo no se ve por más de `NODE_DEAD_AFTER_SECONDS`, se marca como DEAD.
+- El líder usa `XAUTOCLAIM` para reclamar trabajos pendientes más antiguos que `JOB_MIN_IDLE_MS`.
+- Los trabajos reclamados se re-publican para que otros workers los procesen.
+- Si un chunk ya está DONE, el líder lo omite durante la reclamación.
+- Esta lógica permite que trabajos que estaban en manos de un worker caído vuelvan al pool.
+
+9. Mecanismo de comando
+- El líder también lee el stream `stream:commands:{run_id}`.
+- Puede aplicar comandos de control para nodos o runs.
+- Soporta opciones legacy y formato nuevo de dashboard.
+- Ejemplos: PAUSE_WORKER, RESUME_WORKER, DRAIN_WORKER, DISABLE_WORKER, RETRY_CHUNK, REBUILD_FINAL, CANCEL_RUN.
+- Los trabajadores consultan su `control_status` en Redis y cambian comportamiento según el estado.
+
+10. Finalización y reducción
+- El líder verifica `all_chunks_done` comparando conteo de chunks DONE con total.
+- Al completarse, entra en estado REDUCING.
+- Valida que cada parcial exista y que su checksum coincida con el almacenado.
+- Descarga parciales si es necesario y concatena todos por orden de `chunk_index`.
+- Sube el resultado final como `similarity_map.out` y un `summary.json`.
+- Cambia el estado a COMPLETED y publica un evento de finalización.
+- Si falla la validación, marca los chunks en RETRY para reprocesarlos.
+
+11. Datos y claves Redis principales
+- `leader:lock`: lock de líder.
+- `leader:epoch`: contador de epochs de elección de líder.
+- `nodes:{node_id}`: información de heartbeat y control de cada nodo.
+- `nodes:active`: conjunto de nodos activos.
+- `runs:{run_id}:status`: estado global de la corrida.
+- `runs:{run_id}:manifest`: manifiesto JSON de chunks.
+- `runs:{run_id}:stats`: estadísticas del run para dashboard.
+- `runs:{run_id}:meta`: metadatos de la corrida.
+- `chunk:{run_id}:{chunk_id}`: estado y metadatos de cada chunk.
+- `stream:jobs:{run_id}`: flujo de trabajos.
+- `stream:commands:{run_id}`: flujo de comandos.
+- `stream:events:{run_id}`: eventos para frontend.
+
+12. Variables de configuración relevantes
+- NODE_ID: identidad del nodo.
+- NODE_PRIORITY: prioridad para la elección de líder.
+- CAN_BE_LEADER: habilita la participación en liderazgo.
+- LEADER_CAN_PROCESS: si el líder puede también procesar como worker.
+- REDIS_URL: conexión a Redis.
+- RUN_ID: ID de la ejecución.
+- CONTROL_PLANE_HOST / CONTROL_PLANE_USER: destino SCP/SSH.
+- LOCAL_DATA_DIR: cache local de archivos y parciales.
+- INPUT_A_NAME / INPUT_B_NAME: nombres de archivo de entrada.
+- CHUNK_SIZE_BYTES: tamaño de fragmento de procesamiento.
+- LEADER_LOCK_TTL_MS, LEADER_RENEW_INTERVAL_SECONDS: parámetros de elección.
+- NODE_DEAD_AFTER_SECONDS: tiempo para considerar un nodo caído.
+- JOB_MIN_IDLE_MS: tiempo para reclamar trabajos pendientes.
+
+13. Comportamiento ante caída del maestro
+- Si el líder muere, su lock expira.
+- Otro nodo comprobará que la clave `leader:lock` desapareció y tratará de adquirirla.
+- El nuevo líder retomará la coordinación: validará manifiesto, reclamará trabajos atascados y seguirá el run.
+- Los workers existentes siguen vivos y continuarán consumiendo del stream si siguen en estado ACTIVE.
+
+14. Comportamiento ante caída de un worker
+- Si un worker no emite heartbeat, el líder lo marca DEAD.
+- Cualquier trabajo pendiente que estaba en la cola de ese worker se reclamará tras `JOB_MIN_IDLE_MS`.
+- El chunk se volverá a publicar si no estaba ya marcado DONE.
+- El diseño busca evitar reprocesar un chunk terminado y evitar pérdida de tarea.
+
+15. Resumen de la lógica de asignación
+- No hay asignación estática de chunk a nodo: los workers toman trabajos disponibles.
+- El líder publica todos los chunks y los workers se auto-asignan en función de capacidad.
+- El estado de cada chunk en Redis previene duplicados y permite reintentos seguros.
+- El reequilibrio se logra mediante recolección de trabajos atascados y re-publicación.
+
+Este reporte describe cómo funciona el sistema, para qué está diseñado y cómo maneja las caídas de nodos o del líder. Puedes copiarlo directamente a Word.
