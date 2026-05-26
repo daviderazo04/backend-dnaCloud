@@ -12,7 +12,7 @@ from .config import Config
 from .logging_config import log_event
 from .models import ChunkResult, ChunkStatus, WorkerStatus
 from .processor import compare_chunk
-from .redis_state import RedisState, k_node
+from .redis_state import RedisState, k_node_control
 from .scp_client import ScpClient, ScpError
 
 log = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ class Worker:
 
     # ---- control flag ----
     def _control_status(self) -> str:
-        v = self.state.r.hget(k_node(self.cfg.node_id), "control_status")
+        v = self.state.r.hget(k_node_control(self.cfg.node_id), "control_status")
         return v or WorkerStatus.ACTIVE.value
 
     # ---- main loop ----
@@ -94,48 +94,59 @@ class Worker:
                   f"concurrency={self.cfg.worker_concurrency}")
 
         while not self._stop.is_set():
-            status = self._control_status()
-            
-            # Publish event on status change
-            if status != self._last_reported_status:
-                self._last_reported_status = status
-                severity_map = {
-                    WorkerStatus.ACTIVE.value: "info",
-                    WorkerStatus.PAUSED.value: "warning",
-                    WorkerStatus.DRAINING.value: "warning",
-                    WorkerStatus.DISABLED.value: "error",
-                }
-                self.state.publish_event(
-                    self.cfg.run_id,
-                    event_type="worker_status_changed",
-                    severity=severity_map.get(status, "info"),
-                    node_id=self.cfg.node_id,
-                    message=f"Worker status changed to {status}"
-                )
-            
-            if status == WorkerStatus.DISABLED.value:
-                log_event(log, logging.INFO, "worker.disabled", "Sleeping (disabled)")
-                self._stop.wait(2.0)
-                continue
-
-            # Read more jobs only if there's capacity and we aren't paused/draining.
-            capacity = self.cfg.worker_concurrency - len(in_flight)
-            accepting_new = status == WorkerStatus.ACTIVE.value
-            if accepting_new and capacity > 0:
-                self._fetch_and_submit(in_flight, capacity)
-
-            # Reap any completed futures.
-            self._reap(in_flight)
-
-            # DRAINING + no in-flight => exit loop.
-            if status == WorkerStatus.DRAINING.value and not in_flight:
-                log_event(log, logging.INFO, "worker.drained", "All jobs done; exiting")
-                break
-
-            if not in_flight:
-                self._stop.wait(0.5)
+            try:
+                self._tick(in_flight)
+            except Exception:
+                # Never let a transient error kill the worker thread: that would
+                # leave the node heartbeating while silently consuming no jobs.
+                log.exception("Worker tick failed; continuing")
+                self._stop.wait(1.0)
 
         self._pool.shutdown(wait=True)
+
+    def _tick(self, in_flight: dict) -> None:
+        """Run one iteration of the worker loop."""
+        status = self._control_status()
+
+        # Publish event on status change
+        if status != self._last_reported_status:
+            self._last_reported_status = status
+            severity_map = {
+                WorkerStatus.ACTIVE.value: "info",
+                WorkerStatus.PAUSED.value: "warning",
+                WorkerStatus.DRAINING.value: "warning",
+                WorkerStatus.DISABLED.value: "error",
+            }
+            self.state.publish_event(
+                self.cfg.run_id,
+                event_type="worker_status_changed",
+                severity=severity_map.get(status, "info"),
+                node_id=self.cfg.node_id,
+                message=f"Worker status changed to {status}"
+            )
+
+        if status == WorkerStatus.DISABLED.value:
+            log_event(log, logging.INFO, "worker.disabled", "Sleeping (disabled)")
+            self._stop.wait(2.0)
+            return
+
+        # Read more jobs only if there's capacity and we aren't paused/draining.
+        capacity = self.cfg.worker_concurrency - len(in_flight)
+        accepting_new = status == WorkerStatus.ACTIVE.value
+        if accepting_new and capacity > 0:
+            self._fetch_and_submit(in_flight, capacity)
+
+        # Reap any completed futures.
+        self._reap(in_flight)
+
+        # DRAINING + no in-flight => stop the loop.
+        if status == WorkerStatus.DRAINING.value and not in_flight:
+            log_event(log, logging.INFO, "worker.drained", "All jobs done; exiting")
+            self._stop.set()
+            return
+
+        if not in_flight:
+            self._stop.wait(0.5)
 
     def _fetch_and_submit(self, in_flight: dict, capacity: int) -> None:
         try:

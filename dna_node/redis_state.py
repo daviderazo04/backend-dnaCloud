@@ -12,6 +12,7 @@ import redis
 def k_leader_lock() -> str: return "leader:lock"
 def k_leader_epoch() -> str: return "leader:epoch"
 def k_node(node_id: str) -> str: return f"nodes:{node_id}"
+def k_node_control(node_id: str) -> str: return f"nodes:{node_id}:control"
 def k_nodes_active() -> str: return "nodes:active"
 def k_run_status(run_id: str) -> str: return f"runs:{run_id}:status"
 def k_run_manifest(run_id: str) -> str: return f"runs:{run_id}:manifest"
@@ -43,15 +44,30 @@ class RedisState:
         self.r.setex(k_node(node_id), 30, heartbeat_json)  # TTL 30 seconds
         self.r.sadd(k_nodes_active(), node_id)
 
-    def get_node(self, node_id: str) -> dict[str, str]:
-        return self.r.hgetall(k_node(node_id))
+    def get_node(self, node_id: str) -> dict[str, Any]:
+        """Return the latest heartbeat payload for a node.
+
+        Heartbeats are stored as a JSON STRING (see write_heartbeat), so we must
+        decode rather than HGETALL. Returns {} if the node has no live heartbeat
+        (e.g. its TTL expired).
+        """
+        raw = self.r.get(k_node(node_id))
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
 
     def list_active_nodes(self) -> list[str]:
         return list(self.r.smembers(k_nodes_active()))
 
     def mark_node_dead(self, node_id: str) -> None:
-        self.r.hset(k_node(node_id), "status", "DEAD")
+        # The heartbeat STRING key (nodes:{id}) expires on its own TTL; we only
+        # need to drop the node from the active set and record the dead flag in
+        # the separate control HASH so we never collide with the heartbeat type.
         self.r.srem(k_nodes_active(), node_id)
+        self.r.hset(k_node_control(node_id), "status", "DEAD")
 
     # ---- run state ----
     def set_run_status(self, run_id: str, status: str) -> None:

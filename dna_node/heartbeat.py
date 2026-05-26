@@ -12,11 +12,13 @@ import logging
 import os
 import platform
 import psutil
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 from .config import Config
 from .redis_state import RedisState, k_node
@@ -45,6 +47,39 @@ def _read_total_memory_bytes() -> int:
     except OSError:
         pass
     return 0
+
+
+def _read_gpu_usage_percent() -> Optional[int]:
+    """Best-effort GPU utilization (0-100) via nvidia-smi.
+
+    Returns None when no NVIDIA GPU / nvidia-smi is available, so the dashboard
+    keeps showing `gpuUsagePercent: null` (and hides the bar) instead of a fake 0.
+    If multiple GPUs are present, the maximum utilization is reported.
+    """
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    values: list[int] = []
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            values.append(int(float(line)))
+        except ValueError:
+            continue
+    if not values:
+        return None
+    return max(values)
 
 
 def collect_static_info(cfg: Config) -> dict:
@@ -117,6 +152,7 @@ class Heartbeat:
                     "canBeLeader": self.cfg.can_be_leader,
                     "cpuUsage": int(cpu_usage),
                     "memoryUsage": int(memory_usage),
+                    "gpuUsagePercent": _read_gpu_usage_percent(),
                     "concurrency": self.cfg.worker_concurrency,
                     "activeJobs": metrics.get("current_jobs", 0),
                     "completedJobs": metrics.get("completed_jobs", 0),

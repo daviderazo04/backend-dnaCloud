@@ -10,7 +10,7 @@ from typing import Any
 
 from .config import Config
 from .models import ChunkStatus, RunStatus, WorkerStatus
-from .redis_state import RedisState, k_node
+from .redis_state import RedisState, k_node_control
 from .logging_config import log_event
 
 log = logging.getLogger(__name__)
@@ -19,8 +19,10 @@ log = logging.getLogger(__name__)
 # Commands are addressed to a node id (or "*" for all). Workers read their own
 # nodes:{id} hash for control flags (paused/draining/disabled).
 def _set_node_flag(state: RedisState, node_id: str, status: str) -> None:
-    # Note: This still writes to HASH for backward compatibility with worker status reads
-    state.r.hset(k_node(node_id), "control_status", status)
+    # Control flags live in a dedicated HASH (nodes:{id}:control) so they never
+    # collide with the heartbeat STRING key (nodes:{id}), which would otherwise
+    # raise WRONGTYPE and silently kill the worker loop.
+    state.r.hset(k_node_control(node_id), "control_status", status)
 
 
 def apply_command(cfg: Config, state: RedisState, cmd: dict[str, Any]) -> None:

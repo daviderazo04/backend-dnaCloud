@@ -13,7 +13,7 @@ from .leader import Leader
 from .leader_election import LeaderElection
 from .logging_config import log_event, setup_logging
 from .models import WorkerStatus
-from .redis_state import RedisState, k_node
+from .redis_state import RedisState, k_node_control
 from .scp_client import ScpClient
 from .worker import Worker, WorkerMetrics
 
@@ -53,7 +53,7 @@ def main() -> int:
         return "worker"
 
     def status_provider() -> str:
-        cur = state.r.hget(k_node(cfg.node_id), "control_status") or WorkerStatus.ACTIVE.value
+        cur = state.r.hget(k_node_control(cfg.node_id), "control_status") or WorkerStatus.ACTIVE.value
         return cur
 
     hb = Heartbeat(cfg, state, role_provider, status_provider, metrics.snapshot)

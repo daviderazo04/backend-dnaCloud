@@ -110,9 +110,16 @@ class Leader:
         now = time.time()
         for node_id in self.state.list_active_nodes():
             data = self.state.get_node(node_id)
+            if not data:
+                # No live heartbeat string (TTL expired) => node is gone.
+                log_event(log, logging.WARNING, "node.dead",
+                          f"Node {node_id} has no live heartbeat")
+                self.state.mark_node_dead(node_id)
+                continue
             try:
-                last = float(data.get("last_seen", 0))
-            except ValueError:
+                # Heartbeat payload carries `timestamp` in milliseconds.
+                last = float(data.get("timestamp", 0)) / 1000.0
+            except (ValueError, TypeError):
                 last = 0
             if now - last > self.cfg.node_dead_after_seconds:
                 log_event(log, logging.WARNING, "node.dead",
