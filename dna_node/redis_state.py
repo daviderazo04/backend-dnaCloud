@@ -210,7 +210,9 @@ class RedisState:
             chunk_id: Optional chunk ID if event is chunk-related
             **extra: Any additional fields to include
         """
-        event = {
+        # Dashboard reads each XADD entry as flat key/value pairs (not a wrapped
+        # JSON blob), so we expand every field at the top level here.
+        fields: dict[str, str] = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "severity": severity,
             "eventType": event_type,
@@ -218,8 +220,9 @@ class RedisState:
             "message": message,
         }
         if chunk_id:
-            event["chunkId"] = chunk_id
-        event.update(extra)
-        
-        self.r.xadd(k_stream_events(run_id), {"event": json.dumps(event)},
+            fields["chunkId"] = chunk_id
+        for k, v in extra.items():
+            fields[k] = str(v)
+
+        self.r.xadd(k_stream_events(run_id), fields,
                     maxlen=10_000, approximate=True)

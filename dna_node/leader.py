@@ -161,7 +161,12 @@ class Leader:
         for msg_id, fields in msgs:
             self._cmd_last_id = msg_id
             try:
-                cmd = json.loads(fields["cmd"])
+                # Dashboard sends commands as flat fields; legacy publishers wrap
+                # the payload in a single "cmd" JSON field. Support both.
+                if "cmd" in fields:
+                    cmd = json.loads(fields["cmd"])
+                else:
+                    cmd = dict(fields)
                 apply_command(self.cfg, self.state, cmd)
             except Exception:
                 log.exception("Failed to apply command %s", msg_id)
